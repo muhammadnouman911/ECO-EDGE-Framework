@@ -1,0 +1,17 @@
+{
+  "title": "ECO-EDGE: simulator, baselines and reproduction package",
+  "upload_type": "software",
+  "version": "2.0.0",
+  "description": "Discrete-event simulator, baselines (heuristics, tabular Q-learning, PPO, and PPO with the same digital twin and Security-Critic gate), trained policies, raw per-run results and analysis scripts accompanying a manuscript on the modelled inference cost of small-language-model orchestration for edge computing. All results are simulation results with assumed SLM costs.",
+  "creators": [
+    {"name": "Nouman, Muhammad", "affiliation": "University of Haripur, Pakistan; CoE-AITeC, National Centre for Physics, Islamabad, Pakistan"},
+    {"name": "Ibrahim, Muhammad", "affiliation": "Gachon University, Seongnam, South Korea", "orcid": "0000-0001-8729-8759"},
+    {"name": "Ahmed, Toqeer", "affiliation": "CoE-AITeC, National Centre for Physics, Islamabad, Pakistan"},
+    {"name": "Choi, Chang", "affiliation": "Gachon University, Seongnam, South Korea"},
+    {"name": "Wang, Yupeng", "affiliation": "Shenyang Aerospace University, China"}
+  ],
+  "license": "MIT",
+  "access_right": "open",
+  "keywords": ["edge computing", "small language models", "task offloading", "reinforcement learning", "digital twin", "simulation"],
+  "related_identifiers": [{"relation": "isSupplementTo", "identifier": "https://github.com/muhammadnouman911/ECO-EDGE-Framework", "scheme": "url"}]
+}

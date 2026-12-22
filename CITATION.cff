@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using the metadata below."
+title: "ECO-EDGE: simulator, baselines and reproduction package"
+type: software
+version: "2.0.0"
+date-released: "2026-12-20"
+license: MIT
+repository-code: "https://github.com/muhammadnouman911/ECO-EDGE-Framework"
+authors:
+  - family-names: Nouman
+    given-names: Muhammad
+    affiliation: "University of Haripur, Pakistan; CoE-AITeC, National Centre for Physics, Islamabad, Pakistan"
+  - family-names: Ibrahim
+    given-names: Muhammad
+    orcid: "https://orcid.org/0000-0001-8729-8759"
+    affiliation: "Gachon University, Seongnam, South Korea"
+  - family-names: Ahmed
+    given-names: Toqeer
+    affiliation: "CoE-AITeC, National Centre for Physics, Islamabad, Pakistan"
+  - family-names: Choi
+    given-names: Chang
+    affiliation: "Gachon University, Seongnam, South Korea"
+  - family-names: Wang
+    given-names: Yupeng
+    affiliation: "Shenyang Aerospace University, China"
+keywords: [edge computing, small language models, task offloading, reinforcement learning, digital twin, simulation]
+abstract: "Discrete-event simulator, baselines (heuristics, tabular Q-learning, PPO and twin/security-equipped PPO), trained policies, raw results and analysis scripts accompanying a manuscript on the modelled inference cost of small-language-model orchestration at the edge."

@@ -27,3 +27,6 @@ build/
 
 # Jupyter
 .ipynb_checkpoints/
+
+# PPO training checkpoints (not part of the release)
+*.ckpt

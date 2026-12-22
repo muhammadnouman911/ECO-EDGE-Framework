@@ -1,0 +1,5 @@
+# Core (simulator, PPO trainer, experiments, analysis). Tested with Python 3.12.3, numpy 2.5.4, scipy 1.18.1, matplotlib 3.11.2.
+numpy>=1.24
+scipy>=1.10
+matplotlib>=3.7
+# The research prototype in prototype/ has its own requirements (prototype/requirements.txt).

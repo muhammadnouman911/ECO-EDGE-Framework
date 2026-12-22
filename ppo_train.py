@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import pickle
 import time
 
 import numpy as np
@@ -77,8 +79,10 @@ def softmax(z):
 class TaskEnv:
     """Sequential decision environment over one simulation run."""
 
-    def __init__(self, cfg: E.Config, seed: int):
+    def __init__(self, cfg: E.Config, seed: int, twin: bool = False, sec: bool = False):
         self.cfg = cfg
+        self.twin, self.sec = twin, sec
+        self.rng_sec = np.random.default_rng(seed + 777)
         self.env = E.Env(cfg, seed)
         self.T = self.env.tasks
         self.k = 0
@@ -92,8 +96,19 @@ class TaskEnv:
             self.snap_slot = slot
 
     def _skip_offline(self):
-        while self.k < self.T["n"] and self.env.offline[int(self.T["origin"][self.k])]:
-            self.k += 1
+        """Skip tasks the policy never sees: offline origin, or blocked by the Security-Critic.
+        The gate's random draw is memoised per task so repeated calls are idempotent."""
+        while self.k < self.T["n"]:
+            k = self.k
+            if self.env.offline[int(self.T["origin"][k])]:
+                self.k += 1; continue
+            if self.sec and self.T["adv"][k]:
+                if getattr(self, "_chk", -1) != k:
+                    self._chk = k
+                    self._blk = self.rng_sec.random() < self.cfg.sec_detect
+                if self._blk:
+                    self.k += 1; continue
+            break
 
     def obs(self):
         self._skip_offline()
@@ -103,18 +118,22 @@ class TaskEnv:
         self._snapshot(int(t // self.cfg.slot_ms), t)
         o = int(self.T["origin"][k])
         self.cands = E._candidates(self.env, o)
+        if self.twin:
+            return E._features_twin(self.env, k, self.cands, t + self.DECISION_MS + self.cfg.twin_rtt_ms)
         return E._features(self.env, k, self.cands, self.snap, t + self.DECISION_MS)
 
     def step(self, a):
         k = self.k; t = self.T["arr"][k]
         self.env.energy_think += E.PPOAgent.DECISION_J
         e0 = self.env.energy_exec
-        code, lat = self.env.execute(k, self.cands[a], t + self.DECISION_MS)
+        t_ready = t + self.DECISION_MS + (self.cfg.twin_rtt_ms if self.twin else 0.0)
+        code, lat = self.env.execute(k, self.cands[a], t_ready)
         ws, wt, we = self.w
         r = ws * (1.0 if code == E.FAIL_NONE else 0.0) \
             - wt * min(lat / self.T["deadline"][k], 3.0) \
             - we * min((self.env.energy_exec - e0) / 5.0, 3.0)
         self.k += 1
+        self._skip_offline()               # trailing blocked / offline tasks must not leave obs() empty
         self.succ = getattr(self, "succ", 0) + (code == E.FAIL_NONE)
         return r, self.k >= self.T["n"]
 
@@ -123,14 +142,22 @@ def train(args):
     rng = np.random.default_rng(args.seed)
     cfg = E.Config(n_edge=args.n_edge)
     probe = E.Env(cfg, 0)
-    d_in = E.obs_dim(probe); n_act = len(E._candidates(probe, 0))
+    d_in = E.obs_dim_twin(probe) if args.twin else E.obs_dim(probe); n_act = len(E._candidates(probe, 0))
     actor = MLP(d_in, n_act, rng=rng); critic = MLP(d_in, 1, rng=rng, out_scale=1.0)
     lr, clip, gamma, lam, n_steps, batch, epochs, ent_coef = 3e-4, 0.2, 0.99, 0.95, 2048, 64, 10, 0.01
 
     ep_seed = 1000
-    env = TaskEnv(cfg, ep_seed); ob = env.obs()
     total, t0, log = 0, time.time(), []
     ep_ret, ep_rets = 0.0, []
+    ck = args.out.replace(".npz", ".ckpt")
+    if args.resume and os.path.exists(ck):          # resume after an interrupted run (new episode seed)
+        c = pickle.load(open(ck, "rb"))
+        for obj, key in ((actor, "actor"), (critic, "critic")):
+            obj.p, obj.m, obj.v, obj.t = c[key]
+        total, log, ep_seed = c["total"], c["log"], c["ep_seed"] + 1
+        rng = np.random.default_rng(c["rng_seed"])
+        print(f"resumed at {total} steps", flush=True)
+    env = TaskEnv(cfg, ep_seed, args.twin, args.sec); ob = env.obs()
     while total < args.steps:
         O = np.zeros((n_steps, d_in)); A = np.zeros(n_steps, int); R = np.zeros(n_steps)
         D = np.zeros(n_steps); V = np.zeros(n_steps + 1); LP = np.zeros(n_steps)
@@ -143,7 +170,7 @@ def train(args):
             ep_ret += r
             if done:
                 ep_rets.append((ep_ret, env.succ / env.T["n"])); ep_ret = 0.0
-                ep_seed += 1; env = TaskEnv(cfg, ep_seed); ob = env.obs(); D[i] = 1.0
+                ep_seed += 1; env = TaskEnv(cfg, ep_seed, args.twin, args.sec); ob = env.obs(); D[i] = 1.0
             else:
                 ob = env.obs()
         V[n_steps] = critic.forward(ob[None])[0][0, 0]
@@ -180,11 +207,13 @@ def train(args):
                 dv = (v[:, 0] - ret[idx])[:, None] / len(idx)      # 0.5*(v-R)^2
                 critic.adam(critic.backward(cc, dv), lr)
         total += n_steps
+        pickle.dump(dict(actor=(actor.p, actor.m, actor.v, actor.t), critic=(critic.p, critic.m, critic.v, critic.t),
+                         total=total, log=log, ep_seed=ep_seed, rng_seed=int(rng.integers(1 << 30))), open(ck, "wb"))
         if ep_rets:
             log.append((total, float(np.mean([e[0] for e in ep_rets[-3:]])), float(np.mean([e[1] for e in ep_rets[-3:]]))))
             print(f"steps={total:7d}  ep_return={log[-1][1]:8.1f}  ep_success={log[-1][2]:.3f}  [{time.time()-t0:.0f}s]", flush=True)
     np.savez(args.out, **actor.p)
-    json.dump({"steps": args.steps, "n_edge": args.n_edge, "seed": args.seed, "log": log,
+    json.dump({"steps": args.steps, "n_edge": args.n_edge, "seed": args.seed, "twin": args.twin, "sec": args.sec, "log": log,
                "hyper": dict(lr=lr, clip=clip, gamma=gamma, gae_lambda=lam, n_steps=n_steps,
                              batch=batch, epochs=epochs, ent_coef=ent_coef, net_arch=[128, 128])},
               open(args.out.replace(".npz", "_log.json"), "w"), indent=1)
@@ -196,4 +225,7 @@ if __name__ == "__main__":
     ap.add_argument("--n-edge", type=int, default=200)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default="ppo_weights.npz")
+    ap.add_argument("--resume", action="store_true", help="resume from <out>.ckpt (written every rollout)")
+    ap.add_argument("--twin", action="store_true", help="observe the exact digital-twin state (revision, R2-2)")
+    ap.add_argument("--sec", action="store_true", help="train behind the Security-Critic gate (revision, R2-2)")
     train(ap.parse_args())

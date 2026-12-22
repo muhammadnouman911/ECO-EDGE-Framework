@@ -87,6 +87,14 @@ class Config:
     use_affinity: bool = True
     fixed_tier: str = "2.7B"               # tier when elastic is off
     twin_noise: float = 0.0                # relative error of the digital twin's queue/busy-time state (0 = exact; sensitivity)
+    # ---- revision (OJ-COMS) options; all defaults reproduce the original results ----
+    think_e_scale: float = 1.0             # multiplies every SLM tier's inference energy (R1-1 sensitivity)
+    think_t_scale: float = 1.0             # multiplies every SLM tier's inference latency (R1-1 sensitivity)
+    no_slm: bool = False                   # same pipeline, but a non-SLM decision unit (2 ms / 5 mJ, exact grounding)
+    twin_rtt_ms: float = 0.0               # Tier-1 -> MEC twin round-trip added to the decision latency (R2-8)
+    semantic: bool = False                 # richer model-quality channel (R1-5, R1-8, R2-1)
+    p_complex: float = 0.30                # share of intents that are semantically demanding
+    mu_complex: tuple = (0.30, 0.55, 0.90) # grounding accuracy of tiers 0.5B/1.1B/2.7B on demanding intents
 
 
 @dataclass
@@ -110,6 +118,11 @@ class Result:
     energy_coord_J: float         # coordination messaging energy
     nodes_depleted: int
     tier_counts: Dict[str, int] = field(default_factory=dict)
+    # revision: latency accounting that does not condition on execution (R1-14)
+    mean_latency_benign_ms: float = float("nan")   # executed benign requests only
+    p95_latency_benign_ms: float = float("nan")
+    mean_latency_pen_ms: float = float("nan")      # all non-blocked requests; non-executed -> latency := deadline
+    n_executed: int = 0
 
     @property
     def success_rate(self):
@@ -280,9 +293,17 @@ class EcoEdge:
     def __init__(self, env: Env, cfg: Config):
         self.env, self.cfg = env, cfg
         self.rng = np.random.default_rng(env.rng.integers(1 << 30))
+        self.tiers = {k: dict(v) for k, v in TIERS.items()}
+        for v in self.tiers.values():
+            v["energy"] *= cfg.think_e_scale
+            v["latency"] *= cfg.think_t_scale
+        if cfg.no_slm:                       # non-SLM decision unit: RL-class cost, exact grounding
+            self.tiers = {"nonSLM": dict(energy=0.005, latency=2.0, noise=0.0, acc=1.0)}
 
     def tier_for(self, i: int, deadline: float) -> str:
         """Elastic Intelligence: tier = min(SoC-permitted tier, deadline-permitted tier)."""
+        if self.cfg.no_slm:
+            return "nonSLM"
         if not self.cfg.use_elastic:
             return self.cfg.fixed_tier
         # deadline-permitted tier: inference latency must leave slack for execution
@@ -306,14 +327,29 @@ class EcoEdge:
             return FAIL_OFFLINE, 0.0
         # --- Act: one SLM inference per orchestration request ---
         tier = self.tier_for(o, T["deadline"][k])
-        env.energy_think += TIERS[tier]["energy"]
+        TR = self.tiers[tier]
+        env.energy_think += TR["energy"]
         if env.is_batt[o]:
-            env._drain(o, TIERS[tier]["energy"])
-        env.tier_counts[tier] += 1
-        t_ready = t + TIERS[tier]["latency"]
+            env._drain(o, TR["energy"])
+        env.tier_counts[tier] = env.tier_counts.get(tier, 0) + 1
+        t_ready = t + TR["latency"]
+        if cfg.use_twin:
+            t_ready += cfg.twin_rtt_ms           # Tier-1 -> MEC twin round trip (0 in the original model)
         env.coord_msg(o, 1024)                  # compressed state vector to regional twin
         dl_perceived = T["deadline"][k]
-        if self.rng.random() > TIERS[tier]["acc"]:       # intent mis-grounding
+        acc = TR["acc"]
+        ttype_perc = int(T["type"][k])
+        if cfg.semantic and not cfg.no_slm:
+            # demanding intents: lower grounding accuracy; a mis-grounded demanding intent corrupts
+            # the task class the planner sees (-> wrong accelerator affinity) as well as the deadline
+            if self.rng.random() < cfg.p_complex:
+                acc = cfg.mu_complex[TIER_ORDER.index(tier)] if tier in TIER_ORDER else acc
+                if self.rng.random() > acc:
+                    ttype_perc = int(self.rng.integers(N_TYPES))
+                    dl_perceived *= self.rng.uniform(0.5, 2.0)
+            elif self.rng.random() > acc:
+                dl_perceived *= self.rng.uniform(0.5, 2.0)
+        elif self.rng.random() > acc:                    # intent mis-grounding
             dl_perceived *= self.rng.uniform(0.5, 2.0)
         # --- Security gate (metadata/embedding checks, no extra inference) ---
         if cfg.use_security:
@@ -326,7 +362,7 @@ class EcoEdge:
         cands = [o] + [int(x) for x in env.nbrs[o]] + [env.N + int(env.home_mec[o])]
         if env.M > 1:
             cands.append(env.N + int(env.backup_mec[o]))
-        noise = TIERS[tier]["noise"]
+        noise = TR["noise"]
         ttype = int(T["type"][k])
         scored = []
         for s in cands:
@@ -352,7 +388,7 @@ class EcoEdge:
             avail = 1.0 - min(1.0, q_obs / env.qmax[s])
             hops = 0 if s == o else (2 if is_mec else 1)
             if cfg.use_affinity:
-                score = 0.4 * _sim(env.spec[s] == ttype if not is_mec else False, is_mec) \
+                score = 0.4 * _sim(env.spec[s] == ttype_perc if not is_mec else False, is_mec) \
                     + 0.4 * avail + 0.2 / (1.0 + hops)
             else:
                 score = avail + 0.001 / (1.0 + hops)     # least-loaded, nearest tie-break
@@ -567,6 +603,80 @@ class PPOAgent:
         return env.execute(k, cands[a], t + self.DECISION_MS)
 
 
+class PPOSecAgent(PPOAgent):
+    """Frozen PPO scheduler + the same Security-Critic gate as ECO-EDGE (revision, R2-2).
+    Isolates the benefit of the screening stage from the benefit of the SLM."""
+    name = "PPO_SEC"
+
+    def decide(self, k, slot, t):
+        env, cfg, T = self.env, self.cfg, self.env.tasks
+        o = int(T["origin"][k])
+        if env.offline[o]:
+            return FAIL_OFFLINE, 0.0
+        self._snapshot(slot, t)
+        env.energy_think += self.DECISION_J
+        env.coord_msg(o, 2048)
+        t_ready = t + self.DECISION_MS
+        if T["adv"][k]:
+            if self.rng.random() < cfg.sec_detect:
+                return FAIL_SECURITY, 0.0
+        elif self.rng.random() < cfg.sec_fpr:
+            t_ready += cfg.scrutiny_ms
+        cands = _candidates(env, o)
+        x = _features(env, k, cands, self.snap, t_ready)
+        a = int(np.argmax(self.logits(x)))
+        return env.execute(k, cands[a], t_ready)
+
+
+FEAT_PER_CAND_TWIN = 5
+
+
+def _features_twin(env: Env, k: int, cands: List[int], t_ready: float) -> np.ndarray:
+    """Observation of a twin-equipped learned scheduler: EXACT regional queue length and
+    residual busy time of every candidate at decision time (what ECO-EDGE's twin provides)."""
+    T = env.tasks
+    o = int(T["origin"][k]); ttype = int(T["type"][k]); dl = T["deadline"][k]
+    f = []
+    for s in cands:
+        q = env.qlen(s, t_ready) / env.qmax[s]
+        proc = env.proc_ms(s, T["comp"][k], ttype) / dl
+        tr, _ = env.transfer_ms(o, s, T["data"][k])
+        wait = max(0.0, env.busy_until[s] - (t_ready + tr)) / dl
+        f += [min(q, 1.0), min(proc, 3.0), min(tr / dl, 3.0), min(wait, 3.0), float(s >= env.N)]
+    onehot = [0.0] * N_TYPES; onehot[ttype] = 1.0
+    f += onehot + [dl / 500.0, env.soc[o], 0.0]
+    return np.asarray(f, dtype=np.float64)
+
+
+def obs_dim_twin(env: Env) -> int:
+    return len(_candidates(env, 0)) * FEAT_PER_CAND_TWIN + N_TYPES + 3
+
+
+class PPOTwinSecAgent(PPOAgent):
+    """PPO scheduler that receives the same digital-twin state as ECO-EDGE and sits behind the
+    same Security-Critic gate (revision, R2-2/R2-3): the fair 'validation-equipped learned
+    scheduler' control.  Weights must be trained with ppo_train.py --twin --sec."""
+    name = "PPO_TWIN_SEC"
+
+    def decide(self, k, slot, t):
+        env, cfg, T = self.env, self.cfg, self.env.tasks
+        o = int(T["origin"][k])
+        if env.offline[o]:
+            return FAIL_OFFLINE, 0.0
+        env.energy_think += self.DECISION_J
+        env.coord_msg(o, 1024)
+        t_ready = t + self.DECISION_MS + cfg.twin_rtt_ms
+        if T["adv"][k]:
+            if self.rng.random() < cfg.sec_detect:
+                return FAIL_SECURITY, 0.0
+        elif self.rng.random() < cfg.sec_fpr:
+            t_ready += cfg.scrutiny_ms
+        cands = _candidates(env, o)
+        x = _features_twin(env, k, cands, t_ready)
+        a = int(np.argmax(self.logits(x)))
+        return env.execute(k, cands[a], t_ready)
+
+
 # ----------------------------------------------------------------------------
 # Runner
 # ----------------------------------------------------------------------------
@@ -582,6 +692,12 @@ def make_orchestrator(algo: str, env: Env, cfg: Config, ppo_weights=None):
     if algo == "PPO_FIT":
         assert ppo_weights is not None, "PPO weights required"
         return PPOAgent(env, cfg, ppo_weights)
+    if algo == "PPO_SEC":
+        assert ppo_weights is not None, "PPO weights required"
+        return PPOSecAgent(env, cfg, ppo_weights)
+    if algo == "PPO_TWIN_SEC":
+        assert ppo_weights is not None, "PPO (twin) weights required"
+        return PPOTwinSecAgent(env, cfg, ppo_weights)
     raise ValueError(algo)
 
 
@@ -602,7 +718,12 @@ def run(algo: str, cfg: Config, seed: int, ppo_weights=None, label: Optional[str
         if T["adv"][k] and code in (FAIL_NONE, FAIL_DEADLINE):
             adv_exec += 1
     ok = codes == FAIL_NONE
-    comp_lat = lats[(codes == FAIL_NONE) | (codes == FAIL_DEADLINE)]
+    execd = (codes == FAIL_NONE) | (codes == FAIL_DEADLINE)
+    comp_lat = lats[execd]
+    ben = execd & ~T["adv"]
+    ben_lat = lats[ben]
+    nb = codes != FAIL_SECURITY                       # all non-blocked requests
+    pen = np.where(execd, lats, T["deadline"])[nb]    # non-executed failures: latency := deadline (lower bound)
     return Result(
         algo=label or algo, n_edge=cfg.n_edge, seed=seed, n_tasks=int(n),
         success=int(ok.sum()),
@@ -619,6 +740,10 @@ def run(algo: str, cfg: Config, seed: int, ppo_weights=None, label: Optional[str
         energy_coord_J=float(env.energy_coord),
         nodes_depleted=int(env.offline.sum()),
         tier_counts=dict(env.tier_counts),
+        mean_latency_benign_ms=float(ben_lat.mean()) if len(ben_lat) else float("nan"),
+        p95_latency_benign_ms=float(np.percentile(ben_lat, 95)) if len(ben_lat) else float("nan"),
+        mean_latency_pen_ms=float(pen.mean()) if len(pen) else float("nan"),
+        n_executed=int(execd.sum()),
     )
 
 
